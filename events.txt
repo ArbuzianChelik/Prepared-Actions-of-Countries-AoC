@@ -1,0 +1,2065 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using EditorAttributes;
+using UnityEngine;
+
+// Token: 0x02000062 RID: 98
+public class Events : MySingleton<Events>
+{
+	// Token: 0x060002CC RID: 716 RVA: 0x0000F8EE File Offset: 0x0000DAEE
+	public static Nation GetN(int id)
+	{
+		return Events.allNations[id];
+	}
+
+	// Token: 0x060002CD RID: 717 RVA: 0x0000F8FC File Offset: 0x0000DAFC
+	public override void Awake()
+	{
+		base.Awake();
+		Events.activeNations = new List<Nation>();
+		Events.activeWars = new List<War>();
+		Events.alliances = new List<Alliance>();
+		Events.allCities = new List<City>();
+		Events.allNations = new List<Nation>
+		{
+			new Nation()
+		};
+	}
+
+	// Token: 0x060002CE RID: 718 RVA: 0x0000F94C File Offset: 0x0000DB4C
+	private void Start()
+	{
+		Settings.dayZeroTime = Time.time;
+	}
+
+	// Token: 0x060002CF RID: 719 RVA: 0x0000F958 File Offset: 0x0000DB58
+	public void SaveData(DataCollection collection)
+	{
+		Events.alliances.RemoveAll((Alliance alliance) => alliance.ids.Count == 0);
+		GameData gameData = collection.gameData;
+		gameData.startingYear = this.startYear;
+		gameData.startingMonth = this.startMonth;
+		gameData.currentGameTime = this.inGameTime;
+		gameData.nations = new List<NationBase>();
+		gameData.alliances = Events.alliances;
+		gameData.wars = Events.activeWars;
+		gameData.achData = this.achievementData;
+		collection.flags = new List<Texture2D>();
+		collection.flagNames = new List<string>();
+		int num = 1;
+		for (int i = 1; i < Events.allNations.Count; i++)
+		{
+			Events.allNations[i].ApplySaveData();
+			if (Events.allNations[i].flag != null)
+			{
+				Events.allNations[i].flagId = num;
+				collection.flags.Add(Events.allNations[i].flag);
+				collection.flagNames.Add(Events.allNations[i].name);
+				num++;
+			}
+			else
+			{
+				Events.allNations[i].flagId = 0;
+			}
+			gameData.nations.Add(Events.allNations[i]);
+		}
+		gameData.cities = new List<SaveCity>();
+		foreach (City city in Events.allCities)
+		{
+			Nation rightfulOwner = city.rightfulOwner;
+			int rightfulOwnerId = (rightfulOwner != null) ? rightfulOwner.id : 0;
+			gameData.cities.Add(new SaveCity(city.tile.x, city.tile.y, rightfulOwnerId, city.name, Mathf.RoundToInt(city.RevoltProgress)));
+		}
+	}
+
+	// Token: 0x060002D0 RID: 720 RVA: 0x0000FB58 File Offset: 0x0000DD58
+	internal void GetAchievementStats(bool useSavefileData, bool randomSim = false)
+	{
+		if (useSavefileData)
+		{
+			this.achievementData = MySingletonPersistent<PersistentDataManager>.Instance.GetDataCollection().gameData.achData.DeepCopy();
+			return;
+		}
+		if (!randomSim)
+		{
+			int num = int.MaxValue;
+			using (List<Nation>.Enumerator enumerator = Events.activeNations.GetEnumerator())
+			{
+				while (enumerator.MoveNext())
+				{
+					Nation nation = enumerator.Current;
+					if (nation.area == num && (float)this.achievementData.smallIds.Count < (float)Events.activeNations.Count * 0.1f)
+					{
+						this.achievementData.smallIds.Add(nation.id);
+					}
+					else if (nation.area < num)
+					{
+						this.achievementData.smallIds = new List<int>
+						{
+							nation.id
+						};
+						num = nation.area;
+					}
+				}
+				goto IL_E1;
+			}
+		}
+		this.achievementData.smallIds.Clear();
+		IL_E1:
+		this.achievementData.starters = Events.activeNations.Count;
+		this.achievementData.ironMan = true;
+	}
+
+	// Token: 0x060002D1 RID: 721 RVA: 0x0000FC78 File Offset: 0x0000DE78
+	public bool ManualAlly(Nation a, Nation b)
+	{
+		if (b == null)
+		{
+			return true;
+		}
+		if (a.CanGetAlliedTo(b, true))
+		{
+			this.DoAlliance(a, b);
+			MySingleton<StatsManager>.Instance.RemapGraph();
+			return true;
+		}
+		MySingleton<ModalAlertPanel>.Instance.ShowLoc("ac_ally_warning", "ac_ally_warning_info", true, 2f);
+		return false;
+	}
+
+	// Token: 0x060002D2 RID: 722 RVA: 0x0000FCB8 File Offset: 0x0000DEB8
+	public void ManualBreakAlly(Nation n)
+	{
+		if (n.alliance != null)
+		{
+			PopupCommands.Instance.AllyLeaveText(n);
+			n.alliance.RemoveFromAlliance(n);
+			if (Settings.diploView)
+			{
+				MySingleton<Map>.Instance.UpdateWholeMap();
+			}
+			MySingleton<StatsManager>.Instance.RemapGraph();
+		}
+	}
+
+	// Token: 0x060002D3 RID: 723 RVA: 0x0000FCF4 File Offset: 0x0000DEF4
+	public bool ManualPuppet(Nation liege, Nation puppet)
+	{
+		if (puppet == null)
+		{
+			return true;
+		}
+		if (!this.TryEstablishingPuppet(liege, puppet, 30, 50))
+		{
+			MySingleton<ModalAlertPanel>.Instance.ShowLoc("ac_puppet_control_fail", "ac_puppet_control_fail_info", true, 2f);
+			return false;
+		}
+		return true;
+	}
+
+	// Token: 0x060002D4 RID: 724 RVA: 0x0000FD28 File Offset: 0x0000DF28
+	public bool ManualRelease(Nation liege, Nation puppet)
+	{
+		if (puppet == null)
+		{
+			return true;
+		}
+		if (puppet.liegeId == liege.id)
+		{
+			puppet.liegeId = 0;
+			liege.puppetIds.Remove(puppet.id);
+			MySingleton<Map>.Instance.UpdateNationTilesOnMap(puppet);
+			MySingleton<Map>.Instance.UpdateNationTilesOnMap(liege);
+			PopupCommands.Instance.ReleasePuppetText(liege, puppet);
+		}
+		return true;
+	}
+
+	// Token: 0x060002D5 RID: 725 RVA: 0x0000FD84 File Offset: 0x0000DF84
+	internal bool ManualDonate(Nation selected, Nation clicked)
+	{
+		if (clicked != null && selected.alliance == clicked.alliance && selected.StoredBns >= 50)
+		{
+			this.DoDonation(selected, clicked, true);
+			return true;
+		}
+		return false;
+	}
+
+	// Token: 0x060002D6 RID: 726 RVA: 0x0000FDB0 File Offset: 0x0000DFB0
+	public void DoDonation(Nation a, Nation b, bool manual)
+	{
+		int num = Mathf.Max(50, Mathf.RoundToInt((float)a.PositiveBonuses * 0.15f));
+		a.StoredBns -= num;
+		b.StoredBns += num;
+		if (MySingletonPersistent<WorldAISettings>.Instance.aiSettings.combatEfficiency != AISettings.CombatEfficiencyType.Static)
+		{
+			b.ModifyCE(-2);
+			b.combatEfficiencyChangeLock = 2;
+			b.alliance.Unity += 0.5f;
+		}
+		PopupCommands.Instance.WarSupportText(a, b, (float)num);
+		PopupCommands.Instance.MoneySprite(a, b);
+		if (Settings.popupDonations || manual)
+		{
+			MySingleton<GameSounds>.Instance.PlayCoinSound();
+		}
+	}
+
+	// Token: 0x060002D7 RID: 727 RVA: 0x0000FE58 File Offset: 0x0000E058
+	public void ManualAnnex(Nation a, Nation b, bool overrideRightfulCityOwner)
+	{
+		if (b == null || b == a)
+		{
+			return;
+		}
+		if (overrideRightfulCityOwner)
+		{
+			foreach (City city in b.cities)
+			{
+				if (city.rightfulOwner == b)
+				{
+					city.SetRightfulOwner(a);
+				}
+			}
+		}
+		global::Logger.Log(string.Format("Manual annex {0}'s {1} tiles to {2}", b, b.tiles.Count, a), global::Logger.Category.GameEvents);
+		a.tiles.UnionWith(b.tiles);
+		foreach (LandTile landTile in b.tiles)
+		{
+			landTile.AnnexTile(a);
+		}
+		b.tiles.Clear();
+		foreach (Nation nation in b.neighbours)
+		{
+			if (nation != a)
+			{
+				if (!a.neighbours.Contains(nation))
+				{
+					a.neighbours.Add(nation);
+				}
+				if (!nation.neighbours.Contains(a))
+				{
+					nation.neighbours.Add(a);
+				}
+			}
+		}
+		a.killedIds.Add(b.id);
+		b.killerId = a.id;
+		this.DestroyNation(b, null);
+		MySingleton<Map>.Instance.UpdateNationTilesOnMap(a);
+		MySingleton<StatsManager>.Instance.RemapGraph();
+		MySingleton<NationDiplomacy>.Instance.CheckDiplomacyUpdate(a);
+	}
+
+	// Token: 0x060002D8 RID: 728 RVA: 0x0000FFFC File Offset: 0x0000E1FC
+	public void NaturalAnnex(Nation a, Nation b)
+	{
+		global::Logger.Log(string.Format("{0} annexed {1}'s {2} tiles", a, b, b.tiles.Count), global::Logger.Category.GameEvents);
+		a.tiles.UnionWith(b.tiles);
+		int num = 0;
+		int num2 = (int)Mathf.Ceil((float)b.area / 100f);
+		foreach (LandTile landTile in b.tiles)
+		{
+			num = Utils.IncreaseIndexLoop(num, num2 - 1, 0);
+			if (num == 0)
+			{
+				PopupCommands.Instance.Smoke(landTile);
+			}
+			landTile.AnnexTile(a);
+		}
+		b.tiles.Clear();
+		foreach (Nation nation in b.neighbours)
+		{
+			if (nation != a)
+			{
+				if (!a.neighbours.Contains(nation))
+				{
+					a.neighbours.Add(nation);
+				}
+				if (!nation.neighbours.Contains(a))
+				{
+					nation.neighbours.Add(a);
+				}
+			}
+		}
+		this.DestroyNation(b, a);
+		MySingleton<Map>.Instance.UpdateNationTilesOnMap(a);
+		MySingleton<StatsManager>.Instance.RemapGraph();
+	}
+
+	// Token: 0x060002D9 RID: 729 RVA: 0x00010154 File Offset: 0x0000E354
+	public void AnnexUnion(Alliance alliance)
+	{
+		Nation n = Events.GetN(alliance.ids[0]);
+		Nation nation = new Nation();
+		nation.id = Events.allNations.Count;
+		nation.color = alliance.color;
+		nation.name = alliance.name;
+		if (n.flag != null)
+		{
+			nation.flag = n.flag.CopyFlag();
+		}
+		else if (Settings.randomFlags)
+		{
+			nation.flag = MySingleton<FlagGenerator>.Instance.GetRandomFlag();
+		}
+		nation.SetNewPos(n.Position);
+		nation.SetOriginalPos(nation.Position.position);
+		nation.startYear = this.inGameTime;
+		nation.isUnion = true;
+		Events.allNations.Add(nation);
+		Events.activeNations.Add(nation);
+		for (int i = alliance.ids.Count - 1; i >= 0; i--)
+		{
+			Nation n2 = Events.GetN(alliance.ids[i]);
+			nation.StoredBns += Mathf.RoundToInt((float)n2.StoredBns * 0.3f);
+			PopupCommands.Instance.UniteText(nation, n2);
+			foreach (LandTile landTile in n2.tiles)
+			{
+				if (landTile.rightfulOwner == n2)
+				{
+					landTile.SetRightfulOwner(nation);
+				}
+				n2.occupiedTiles.Clear();
+			}
+			this.ManualAnnex(nation, n2, true);
+		}
+		this.SpawnNationObjects(nation);
+		PopupCommands.Instance.UnionUnified(nation);
+	}
+
+	// Token: 0x060002DA RID: 730 RVA: 0x000102F4 File Offset: 0x0000E4F4
+	private bool TryEstablishingPuppet(Nation master, Nation puppet, int puppetRank = 30, int puppetLoyalty = 50)
+	{
+		if (master.IsPuppet())
+		{
+			return false;
+		}
+		if (puppet.puppetIds.Count > 0 || puppet.IsPuppet())
+		{
+			return false;
+		}
+		this.EstablishPuppet(master, puppet, puppetRank, puppetLoyalty);
+		return true;
+	}
+
+	// Token: 0x060002DB RID: 731 RVA: 0x00010324 File Offset: 0x0000E524
+	private void EstablishPuppet(Nation master, Nation puppet, int puppetRank = 30, int puppetLoyalty = 50)
+	{
+		master.puppetIds.Add(puppet.id);
+		if (puppet.alliance != null)
+		{
+			puppet.alliance.RemoveFromAlliance(puppet);
+		}
+		puppet.liegeId = master.id;
+		puppet.puppetRank = puppetRank;
+		puppet.puppetLoyalty = puppetLoyalty;
+		puppet.UpdatePuppetColor();
+		MySingleton<Map>.Instance.UpdateNationTilesOnMap(master);
+		MySingleton<Map>.Instance.UpdateNationTilesOnMap(puppet);
+		PopupCommands.Instance.NewPuppetText(master, puppet);
+		MySingleton<GameSounds>.Instance.PlayPuppetSound();
+	}
+
+	// Token: 0x060002DC RID: 732 RVA: 0x000103A4 File Offset: 0x0000E5A4
+	public void SeizeTerritory(Nation master, Nation puppet, City city)
+	{
+		if (city == null)
+		{
+			return;
+		}
+		List<LandTile> list = new List<LandTile>();
+		foreach (LandTile landTile in new List<LandTile>(puppet.tiles))
+		{
+			if (landTile.isOwnable && this.IsNearRevoltCity(landTile, puppet, city, true))
+			{
+				landTile.SeizeTile(master);
+				list.Add(landTile);
+			}
+		}
+		foreach (LandTile landTile2 in list)
+		{
+			landTile2.CheckIfUnsafe();
+		}
+		PopupCommands.Instance.SeizeTerritoryText(master, puppet, city);
+	}
+
+	// Token: 0x060002DD RID: 733 RVA: 0x0001046C File Offset: 0x0000E66C
+	public bool TryAlliance(Nation n, out Nation newAlly)
+	{
+		newAlly = null;
+		List<Nation> list = new List<Nation>(Events.activeNations);
+		Dictionary<Nation, float> distances = new Dictionary<Nation, float>(list.Count);
+		foreach (Nation nation in list)
+		{
+			distances[nation] = Utils.DistanceSimple(n.Position.position, nation.Position.position);
+		}
+		list.Sort((Nation a, Nation b) => distances[a].CompareTo(distances[b]));
+		Nation nation2 = list[Random.Range(1, Mathf.Min(7, list.Count))];
+		if (n.CanGetAlliedTo(nation2, false))
+		{
+			this.DoAlliance(n, nation2);
+			newAlly = nation2;
+			return true;
+		}
+		return false;
+	}
+
+	// Token: 0x060002DE RID: 734 RVA: 0x00010548 File Offset: 0x0000E748
+	private void DoAlliance(Nation a, Nation b)
+	{
+		if (a.alliance != null)
+		{
+			a.alliance.ids.Add(b.id);
+			a.alliance.Unity += 5f;
+			b.alliance = a.alliance;
+			PopupCommands.Instance.AllyJoinText(b);
+		}
+		else if (b.alliance != null)
+		{
+			b.alliance.ids.Add(a.id);
+			b.alliance.Unity += 5f;
+			a.alliance = b.alliance;
+			PopupCommands.Instance.AllyJoinText(a);
+		}
+		else
+		{
+			a.alliance = new Alliance();
+			a.alliance.name = MySingletonPersistent<RandomNamesV2>.Instance.GetAllianceName(a);
+			a.alliance.color = a.color;
+			a.alliance.ids = new List<int>
+			{
+				a.id,
+				b.id
+			};
+			a.alliance.Unity = 15f;
+			b.alliance = a.alliance;
+			Events.alliances.Add(a.alliance);
+			this.SpawnAllianceName(a.alliance);
+			PopupCommands.Instance.AllyCreationText(a, b);
+		}
+		PopupCommands.Instance.AllySprite(a);
+		PopupCommands.Instance.AllySprite(b);
+		MySingleton<GameSounds>.Instance.PlayAllyJoinSound();
+		MySingleton<NationDiplomacy>.Instance.CheckDiplomacyUpdate(a);
+		MySingleton<NationDiplomacy>.Instance.CheckDiplomacyUpdate(b);
+		MySingleton<Map>.Instance.UpdateWholeMap();
+	}
+
+	// Token: 0x060002DF RID: 735 RVA: 0x000106D8 File Offset: 0x0000E8D8
+	public void DoManualUnion(Nation a, List<Nation> nations)
+	{
+		Alliance alliance = new Alliance();
+		alliance.name = MySingletonPersistent<RandomNamesV2>.Instance.GetUnionName(a);
+		alliance.color = a.color;
+		alliance.ids = new List<int>
+		{
+			a.id
+		};
+		alliance.ids = alliance.ids.Concat(from n in nations
+		select n.id).ToList<int>();
+		alliance.inUnion = true;
+		alliance.Unity = 65f;
+		a.alliance = alliance;
+		foreach (Nation nation in nations)
+		{
+			nation.alliance = alliance;
+		}
+		Events.alliances.Add(alliance);
+		this.SpawnAllianceName(alliance);
+		MySingleton<GameSounds>.Instance.PlayAllyJoinSound();
+		MySingleton<Map>.Instance.UpdateWholeMap();
+	}
+
+	// Token: 0x060002E0 RID: 736 RVA: 0x000107D8 File Offset: 0x0000E9D8
+	public void ManualKill(Nation n)
+	{
+		PopupCommands.Instance.DeathTextManual(n);
+		MySingleton<NationDiplomacy>.Instance.CheckDiplomacyUpdate(n);
+		this.DestroyNation(n, null);
+		MySingleton<StatsManager>.Instance.RemapGraph();
+	}
+
+	// Token: 0x060002E1 RID: 737 RVA: 0x00010802 File Offset: 0x0000EA02
+	public void SimpleNationKill(Nation n)
+	{
+		if (!Session.Instance.activeStateOn && MySingleton<Inputs>.Instance.isPressingShift())
+		{
+			n.Position.city.DestroyCity();
+		}
+		this.DestroyNation(n, null);
+	}
+
+	// Token: 0x060002E2 RID: 738 RVA: 0x00010834 File Offset: 0x0000EA34
+	public void DestroyNation(Nation nation, Nation attacker = null)
+	{
+		if (attacker != null)
+		{
+			global::Logger.Log(nation.name + " was destroyed by " + attacker.name, global::Logger.Category.GameEvents);
+			if (attacker.IsAllied())
+			{
+				attacker.alliance.Unity += 2.5f;
+			}
+		}
+		PopupCommands.Instance.DeathSprite(nation);
+		MySingleton<GameSounds>.Instance.PlayDeathSound();
+		nation.MarkDestroyed();
+		nation.endYear = this.inGameTime;
+		nation.StoredBns = 0;
+		nation.staticBonuses.Clear();
+		nation.temporaryBonuses.Clear();
+		MySingleton<BonusManager>.Instance.NationBonusesUpdated(nation);
+		if (Session.Instance.activeStateOn)
+		{
+			Life life = new Life();
+			life.s = Mathf.FloorToInt(nation.startYear);
+			life.e = Mathf.FloorToInt(this.inGameTime);
+			life.o = nation.originId;
+			life.k = nation.killerId;
+			nation.lives.Insert(0, life);
+		}
+		for (int i = nation.wars.Count - 1; i >= 0; i--)
+		{
+			if (Session.Instance.activeStateOn)
+			{
+				nation.wars[i].RemoveParticipant(nation);
+			}
+			else
+			{
+				nation.wars[i].RemoveParticipantInSetup(nation);
+			}
+		}
+		if (nation.alliance != null)
+		{
+			nation.alliance.RemoveFromAlliance(nation);
+		}
+		if (nation.IsPuppet())
+		{
+			Events.allNations[nation.liegeId].puppetIds.Remove(nation.id);
+			if (MySingleton<Map>.Instance.isPuppetView())
+			{
+				MySingleton<Map>.Instance.UpdateNationTilesOnMap(Events.allNations[nation.liegeId]);
+			}
+			nation.liegeId = 0;
+		}
+		foreach (int index in nation.puppetIds)
+		{
+			Events.allNations[index].liegeId = 0;
+			MySingleton<Map>.Instance.UpdateNationTilesOnMap(Events.allNations[index]);
+		}
+		nation.puppetIds.Clear();
+		Events.activeNations.Remove(nation);
+		int num = 0;
+		int num2 = (int)Mathf.Ceil((float)nation.area / 100f);
+		MySingleton<Map>.Instance.UpdateNationTilesOnMap(nation);
+		global::Logger.Log(string.Format("Clear {0}'s {1} tiles", nation.name, nation.tiles.Count), global::Logger.Category.GameEvents);
+		foreach (LandTile landTile in nation.tiles)
+		{
+			if (landTile.isLand && !landTile.isTheCapital())
+			{
+				num = Utils.IncreaseIndexLoop(num, num2 - 1, 0);
+				if (num == 0)
+				{
+					PopupCommands.Instance.Smoke(landTile);
+				}
+			}
+			landTile.KillTile();
+		}
+		nation.tiles.Clear();
+		if (Settings.diploView && Session.Instance.selectedNation == nation)
+		{
+			MySingleton<Map>.Instance.UpdateWholeMap();
+		}
+		if (this.achievementData.ironMan && Events.activeNations.Count < 2 && this.achievementData.starters >= 50)
+		{
+			SteamStatsManager instance = MySingletonPersistent<SteamStatsManager>.Instance;
+			if (instance == null)
+			{
+				return;
+			}
+			instance.UnlockAchievement(SteamStatsManager.achievementNames.OneNationRemaining, true, false);
+		}
+	}
+
+	// Token: 0x060002E3 RID: 739 RVA: 0x00010B80 File Offset: 0x0000ED80
+	public Nation CreatePresetRevolt(string name, LandTile tile)
+	{
+		Nation nation = new Nation();
+		nation.id = Events.allNations.Count;
+		nation.startYear = this.inGameTime;
+		nation.endYear = this.inGameTime;
+		nation.color = MapUtils.GetRandomColor(Settings.colorScheme);
+		nation.name = name;
+		nation.destroyed = true;
+		nation.SetOriginalPos(tile.position);
+		nation.SetNewPos(tile);
+		Events.allNations.Add(nation);
+		return nation;
+	}
+
+	// Token: 0x060002E4 RID: 740 RVA: 0x00010BF8 File Offset: 0x0000EDF8
+	public void Nuke(LandTile tile)
+	{
+		int x = tile.x;
+		int y = tile.y;
+		int nukeSize = Settings.nukeSize;
+		if (tile.owner != null)
+		{
+			tile.owner.ModifyCE(4);
+			tile.owner.combatEfficiencyChangeLock = 2;
+			tile.owner.StoredBns -= tile.owner.PositiveBonuses / 10;
+		}
+		Object.Instantiate<GameObject>(this.nuke, Map.grid.GetWorldPosition(x, y, true), Quaternion.identity);
+		for (int i = x - nukeSize; i <= x + nukeSize; i++)
+		{
+			for (int j = y - nukeSize; j <= y + nukeSize; j++)
+			{
+				int num = (i - x) * (i - x) + (j - y) * (j - y);
+				int num2 = nukeSize * nukeSize;
+				LandTile value = Map.grid.GetValue(i, j, false);
+				if ((float)num <= (float)num2 / 2f || (num <= num2 && Random.Range(0, 4) == 0))
+				{
+					if (!value.isTheCapital())
+					{
+						value.NukeTile();
+					}
+					else if (Settings.nukeWasteland)
+					{
+						value.SetType(Terrain.Desert);
+					}
+				}
+			}
+		}
+		MySingleton<Map>.Instance.UpdateWholeMap();
+	}
+
+	// Token: 0x060002E5 RID: 741 RVA: 0x00010D10 File Offset: 0x0000EF10
+	public Nation CreateNewNation(int x, int y, int range)
+	{
+		LandTile value = Map.grid.GetValue(x, y, false);
+		if (value.isTheCapital() || !value.isOwnable || !value.isLand)
+		{
+			return null;
+		}
+		Nation nation = new Nation();
+		nation.id = Events.allNations.Count;
+		nation.startYear = this.inGameTime;
+		nation.SetNewPos(value);
+		nation.SetOriginalPos(value.position);
+		nation.color = MapUtils.GetRandomColor(Settings.colorScheme);
+		RandomNameCulture style;
+		nation.name = MySingletonPersistent<RandomNamesV2>.Instance.GenerateAnyNationName(out style, false);
+		if (Settings.randomFlags)
+		{
+			if (nation.name.Equals("Jokupelle"))
+			{
+				nation.flag = MySingleton<FlagGenerator>.Instance.GetJokuPelleFlag();
+			}
+			else
+			{
+				nation.flag = MySingleton<FlagGenerator>.Instance.GetRandomFlag();
+			}
+		}
+		value.SetRightfulOwner(nation);
+		value.NewNationOnTile(nation);
+		for (int i = 0; i < range; i++)
+		{
+			for (int j = 0; j < range - i; j++)
+			{
+				LandTile value2 = Map.grid.GetValue(value.x + i, value.y + j, false);
+				value2.SetRightfulOwner(nation);
+				value2.NewNationOnTile(nation);
+				if (i != 0)
+				{
+					LandTile value3 = Map.grid.GetValue(value.x - i, value.y + j, false);
+					value3.SetRightfulOwner(nation);
+					value3.NewNationOnTile(nation);
+				}
+				if (j != 0)
+				{
+					LandTile value4 = Map.grid.GetValue(value.x + i, value.y - j, false);
+					value4.SetRightfulOwner(nation);
+					value4.NewNationOnTile(nation);
+					if (i != 0)
+					{
+						LandTile value5 = Map.grid.GetValue(value.x - i, value.y - j, false);
+						value5.SetRightfulOwner(nation);
+						value5.NewNationOnTile(nation);
+					}
+				}
+			}
+		}
+		foreach (LandTile landTile in nation.tiles)
+		{
+			landTile.UpdateSafetyAndAlertEnemies();
+		}
+		Events.activeNations.Add(nation);
+		Events.allNations.Add(nation);
+		MySingleton<EconomyManager>.Instance.UpdateIncomeValues();
+		MySingleton<BonusManager>.Instance.CheckNationBonuses(nation);
+		MySingleton<Map>.Instance.UpdateWholeMap();
+		this.SpawnNationObjects(nation);
+		if (value.city == null)
+		{
+			this.SpawnCityObject(nation.Position, Settings.randomCityNames ? MySingletonPersistent<RandomNamesV2>.Instance.GenerateName(style, false) : "", nation.id, 0);
+		}
+		return nation;
+	}
+
+	// Token: 0x060002E6 RID: 742 RVA: 0x00010F74 File Offset: 0x0000F174
+	public void SpawnRandomNationsAndCities()
+	{
+		HashSet<LandTile> hashSet;
+		HashSet<LandTile> hashSet2;
+		HashSet<LandTile> hashSet3;
+		HashSet<LandTile> hashSet4;
+		Map.GetOwnableLandTiles(out hashSet, out hashSet2, out hashSet3, out hashSet4);
+		int num = 0;
+		while (num < Settings.randomNationsToSpawn * 2 && Events.activeNations.Count < Settings.randomNationsToSpawn)
+		{
+			int num2 = Random.Range(0, 100);
+			if (num2 < 30)
+			{
+				if (hashSet2.Count <= 0)
+				{
+					goto IL_E7;
+				}
+				LandTile random = hashSet2.GetRandom<LandTile>();
+				this.CreateNewNation(random.x, random.y, 2);
+				hashSet2.Remove(random);
+			}
+			else if (num2 < 90)
+			{
+				if (hashSet3.Count <= 0)
+				{
+					goto IL_E7;
+				}
+				LandTile random2 = hashSet3.GetRandom<LandTile>();
+				this.CreateNewNation(random2.x, random2.y, 2);
+				hashSet3.Remove(random2);
+			}
+			else
+			{
+				if (num2 >= 100 || hashSet4.Count <= 0)
+				{
+					goto IL_E7;
+				}
+				LandTile random3 = hashSet4.GetRandom<LandTile>();
+				this.CreateNewNation(random3.x, random3.y, 2);
+				hashSet4.Remove(random3);
+			}
+			IL_17B:
+			num++;
+			continue;
+			IL_E7:
+			if (hashSet3.Count > 0)
+			{
+				LandTile random4 = hashSet3.GetRandom<LandTile>();
+				this.CreateNewNation(random4.x, random4.y, 2);
+				hashSet3.Remove(random4);
+				goto IL_17B;
+			}
+			if (hashSet4.Count > 0)
+			{
+				LandTile random5 = hashSet4.GetRandom<LandTile>();
+				this.CreateNewNation(random5.x, random5.y, 2);
+				hashSet4.Remove(random5);
+				goto IL_17B;
+			}
+			if (hashSet2.Count > 0)
+			{
+				LandTile random6 = hashSet2.GetRandom<LandTile>();
+				this.CreateNewNation(random6.x, random6.y, 2);
+				hashSet2.Remove(random6);
+				goto IL_17B;
+			}
+			goto IL_17B;
+		}
+		int num3 = 0;
+		while (num3 < Settings.randomCitiesToSpawn * 2 && Events.allCities.Count < Settings.randomCitiesToSpawn + Settings.randomNationsToSpawn)
+		{
+			LandTile random7 = hashSet.GetRandom<LandTile>();
+			if (random7.city == null && !random7.isTheCapital())
+			{
+				this.SpawnCityObject(random7, MySingletonPersistent<RandomNamesV2>.Instance.GenerateAnyCityName(), 0, 0);
+			}
+			num3++;
+		}
+	}
+
+	// Token: 0x060002E7 RID: 743 RVA: 0x0001116B File Offset: 0x0000F36B
+	public void ManualRevolt(Nation manualRevoltTarget)
+	{
+		if (manualRevoltTarget.GetCityCount() == 0)
+		{
+			return;
+		}
+		if (this.TryRevolt(manualRevoltTarget, true, 1))
+		{
+			MySingleton<GameSounds>.Instance.PlayPeaceSound();
+			return;
+		}
+		MySingleton<ModalAlertPanel>.Instance.ShowLoc("ac_revolt_error_h", "ac_revolt_error_d", true, 2f);
+	}
+
+	// Token: 0x060002E8 RID: 744 RVA: 0x000111A8 File Offset: 0x0000F3A8
+	private bool TryRevolt(Nation nation, bool force = false, int loops = 1)
+	{
+		if (!MySingletonPersistent<WorldAISettings>.Instance.aiSettings.revolts && !force)
+		{
+			return false;
+		}
+		foreach (City city in nation.cities)
+		{
+			if (city.isCity() && (MySingletonPersistent<WorldAISettings>.Instance.aiSettings.revoltNewNations || (city.rightfulOwner != null && city.rightfulOwner.destroyed)) && (force || city.RevoltProgress >= 100f))
+			{
+				Nation target = this.CreateAnyRevoltNation(city, false);
+				city.RevoltProgress = 0f;
+				if (Random.Range(0, 2) == 1)
+				{
+					this.TryWar(nation, target, false, false);
+				}
+				if (nation.IsAllied())
+				{
+					nation.alliance.Unity -= 3f;
+				}
+				foreach (City city2 in nation.cities)
+				{
+					city2.RevoltProgress -= 3f;
+				}
+				if (loops >= 10 && this.achievementData.ironMan)
+				{
+					SteamStatsManager instance = MySingletonPersistent<SteamStatsManager>.Instance;
+					if (instance != null)
+					{
+						instance.UnlockAchievement(SteamStatsManager.achievementNames.TenRevolts, true, false);
+					}
+				}
+				loops++;
+				this.TryRevolt(nation, false, loops);
+				return true;
+			}
+		}
+		return false;
+	}
+
+	// Token: 0x060002E9 RID: 745 RVA: 0x0001134C File Offset: 0x0000F54C
+	public void ReviveNationInSetup(City city)
+	{
+		Nation rightfulOwner = city.rightfulOwner;
+		if (rightfulOwner == null || !rightfulOwner.destroyed)
+		{
+			global::Logger.Error("Tried to revive without a nation or the nation isnt dead", global::Logger.Category.General, null);
+			return;
+		}
+		rightfulOwner.SetNewPos(city.tile);
+		rightfulOwner.SetOriginalPos(city.tile.position);
+		rightfulOwner.startYear = this.inGameTime;
+		rightfulOwner.destroyed = false;
+		rightfulOwner.StoredBns = 50;
+		rightfulOwner.combatEfficiency = 5;
+		city.tile.RevoltOnTile(rightfulOwner);
+		MySingleton<EconomyManager>.Instance.UpdateIncomeValues();
+		city.tile.CheckIfUnsafe();
+		city.tile.SetRightfulOwner(rightfulOwner);
+		MySingleton<Map>.Instance.UpdateNationTilesOnMap(rightfulOwner);
+		this.SpawnNationObjects(rightfulOwner);
+	}
+
+	// Token: 0x060002EA RID: 746 RVA: 0x000113F8 File Offset: 0x0000F5F8
+	public Nation CreateAnyRevoltNation(City city, bool makePuppet)
+	{
+		bool flag = city.rightfulOwner == null || city.rightfulOwner != city.tile.rightfulOwner;
+		return this.CreateRevoltNation(city, makePuppet, flag, flag ? null : city.rightfulOwner, false);
+	}
+
+	// Token: 0x060002EB RID: 747 RVA: 0x00011440 File Offset: 0x0000F640
+	public Nation CreateRevoltNation(City city, bool makePuppet, bool restrictAroundCity, Nation rightfulOwner, bool fromOccupation = false)
+	{
+		if (city == null)
+		{
+			global::Logger.Error("Tried to create revolt but city is null", global::Logger.Category.General, new Exception("Create revolt city is null"));
+			return null;
+		}
+		if (city.tile.isTheCapital())
+		{
+			return null;
+		}
+		Nation owner = city.owner;
+		if (city.isCore())
+		{
+			global::Logger.Error("Tried to revolt on a core", global::Logger.Category.General, null);
+			return null;
+		}
+		Nation nation;
+		if (city.rightfulOwner != null && city.rightfulOwner.destroyed)
+		{
+			nation = city.rightfulOwner;
+			nation.SetNewPos(city.tile);
+			nation.SetOriginalPos(city.tile.position);
+			nation.startYear = this.inGameTime;
+			nation.destroyed = false;
+			nation.killerId = 0;
+			if (nation.lives.Count >= 3 && this.achievementData.ironMan)
+			{
+				SteamStatsManager instance = MySingletonPersistent<SteamStatsManager>.Instance;
+				if (instance != null)
+				{
+					instance.UnlockAchievement(SteamStatsManager.achievementNames.ThreeLives, true, false);
+				}
+			}
+		}
+		else
+		{
+			nation = new Nation();
+			nation.id = Events.allNations.Count;
+			nation.color = MapUtils.GetRandomColor(Settings.colorScheme);
+			RandomNameCulture randomNameCulture;
+			nation.name = ((city.name.Length > 0) ? city.name : MySingletonPersistent<RandomNamesV2>.Instance.GenerateAnyNationName(out randomNameCulture, false));
+			if (fromOccupation && rightfulOwner != null)
+			{
+				nation.name = LocalizationSystem.Localize("occupied_x", new object[]
+				{
+					rightfulOwner.name
+				});
+				nation.flag = MySingleton<FlagGenerator>.Instance.ApplyOccupiedOverlay(rightfulOwner.flag);
+			}
+			else if (Settings.randomFlags)
+			{
+				if (nation.name.Equals("Jokupelle"))
+				{
+					nation.flag = MySingleton<FlagGenerator>.Instance.GetJokuPelleFlag();
+				}
+				else
+				{
+					nation.flag = MySingleton<FlagGenerator>.Instance.GetRandomFlag();
+				}
+			}
+			nation.SetNewPos(city.tile);
+			nation.SetOriginalPos(city.tile.position);
+			nation.startYear = this.inGameTime;
+			Events.allNations.Add(nation);
+			if (city.rightfulOwner == null)
+			{
+				city.SetRightfulOwner(owner);
+			}
+			MySingleton<EconomyManager>.Instance.UpdateIncomeValues();
+		}
+		Events.activeNations.Add(nation);
+		int area = owner.area;
+		this.SpawnAndSpreadNation(nation, city, makePuppet, rightfulOwner, restrictAroundCity);
+		if (makePuppet)
+		{
+			nation.StoredBns = 50;
+		}
+		else
+		{
+			int num = Mathf.RoundToInt((float)owner.PositiveBonuses * Mathf.Min((float)nation.area / (float)area, 0.2f));
+			nation.StoredBns = Mathf.Max(num, 30);
+			owner.StoredBns -= num;
+		}
+		Debug.Log("revolt " + nation.name + " from " + owner.name);
+		MySingleton<BonusManager>.Instance.CheckNationBonuses(nation);
+		MySingleton<BonusManager>.Instance.AddTemporaryBonus<Temporary_NewNation>(nation, Array.Empty<object>());
+		if (!makePuppet)
+		{
+			MySingleton<BonusManager>.Instance.AddTemporaryBonus<Temporary_RevoltSpawned>(owner, Array.Empty<object>());
+		}
+		nation.originId = owner.id;
+		owner.revoltIds.Add(nation.id);
+		this.SpawnNationObjects(nation);
+		MySingleton<NationDiplomacy>.Instance.CheckDiplomacyUpdate(owner);
+		return nation;
+	}
+
+	// Token: 0x060002EC RID: 748 RVA: 0x00011734 File Offset: 0x0000F934
+	private void SpawnAndSpreadNation(Nation nation, City originCity, bool isPuppet, Nation limitToRightfulOwner = null, bool onlyExpandNearCity = false)
+	{
+		Nation owner = originCity.owner;
+		originCity.tile.RevoltOnTile(nation);
+		originCity.RevoltProgress = 0f;
+		if (onlyExpandNearCity || limitToRightfulOwner == null)
+		{
+			this.NewExpand(nation, owner, originCity, limitToRightfulOwner);
+		}
+		else
+		{
+			foreach (LandTile landTile in new List<LandTile>(owner.occupiedTiles))
+			{
+				if (landTile.rightfulOwner == limitToRightfulOwner && !landTile.isTheCapital())
+				{
+					landTile.RevoltOnTile(nation);
+				}
+			}
+		}
+		if (isPuppet || limitToRightfulOwner != null)
+		{
+			using (HashSet<LandTile>.Enumerator enumerator2 = nation.tiles.GetEnumerator())
+			{
+				while (enumerator2.MoveNext())
+				{
+					LandTile landTile2 = enumerator2.Current;
+					landTile2.CheckIfUnsafe();
+				}
+				goto IL_1DB;
+			}
+		}
+		List<LandTile> list = new List<LandTile>();
+		foreach (LandTile landTile3 in nation.tiles)
+		{
+			if (!landTile3.isSafe())
+			{
+				list.Add(landTile3);
+			}
+		}
+		int i = 1;
+		List<LandTile> list2 = new List<LandTile>(list);
+		while (i < 8)
+		{
+			i++;
+			List<LandTile> list3 = new List<LandTile>();
+			for (int j = list.Count - 1; j >= 0; j--)
+			{
+				LandTile randomNeighbour = list[j].GetRandomNeighbour();
+				if (randomNeighbour.owner == owner && randomNeighbour.city == null)
+				{
+					randomNeighbour.RevoltOnTile(nation);
+					list2.Add(randomNeighbour);
+					list3.Add(randomNeighbour);
+				}
+				else if (randomNeighbour.owner == nation && Random.Range(0, 2) == 0)
+				{
+					list3.Add(list[j]);
+				}
+			}
+			list = list3;
+		}
+		foreach (LandTile landTile4 in list2)
+		{
+			landTile4.CheckIfUnsafe();
+		}
+		IL_1DB:
+		if (isPuppet)
+		{
+			this.EstablishPuppet(owner, nation, 20, 30);
+			return;
+		}
+		MySingleton<Map>.Instance.UpdateNationTilesOnMap(nation);
+		PopupCommands.Instance.RevoltText(owner, nation);
+		PopupCommands.Instance.RevoltSprite(nation);
+	}
+
+	// Token: 0x060002ED RID: 749 RVA: 0x00011984 File Offset: 0x0000FB84
+	private void VoronoiExpand(Nation revolt, Nation origin, City originCity, Nation limitToRightfulOwner)
+	{
+		bool useManhattan = MySingletonPersistent<WorldAISettings>.Instance.aiSettings.revoltGeneration == AISettings.RevoltGenerationType.Manhattan || (MySingletonPersistent<WorldAISettings>.Instance.aiSettings.revoltGeneration == AISettings.RevoltGenerationType.Random && Random.Range(0, 2) < 1);
+		foreach (LandTile landTile in new List<LandTile>((limitToRightfulOwner != null) ? origin.occupiedTiles : origin.tiles))
+		{
+			if (landTile.isOwnable && (limitToRightfulOwner == null || (landTile.rightfulOwner == limitToRightfulOwner && !landTile.isTheCapital())) && this.IsNearRevoltCity(landTile, origin, originCity, useManhattan))
+			{
+				landTile.RevoltOnTile(revolt);
+			}
+		}
+	}
+
+	// Token: 0x060002EE RID: 750 RVA: 0x00011A48 File Offset: 0x0000FC48
+	private bool IsNearRevoltCity(LandTile t, Nation originNation, City originCity, bool useManhattan)
+	{
+		float num = useManhattan ? this.ManhattanDistance(originCity.tile, t) : this.EuclideanDistance(originCity.tile, t);
+		for (int i = 0; i < originNation.cities.Count; i++)
+		{
+			if ((useManhattan ? this.ManhattanDistance(originNation.cities[i].tile, t) : this.EuclideanDistance(originNation.cities[i].tile, t)) < num)
+			{
+				return false;
+			}
+		}
+		return true;
+	}
+
+	// Token: 0x060002EF RID: 751 RVA: 0x00011AC8 File Offset: 0x0000FCC8
+	private float ManhattanDistance(LandTile a, LandTile b)
+	{
+		return (float)(Mathf.Abs(a.x - b.x) + Mathf.Abs(a.y - b.y));
+	}
+
+	// Token: 0x060002F0 RID: 752 RVA: 0x00011AF0 File Offset: 0x0000FCF0
+	private float EuclideanDistance(LandTile a, LandTile b)
+	{
+		return Mathf.Pow((float)(a.x - b.x), 2f) + Mathf.Pow((float)(a.y - b.y), 2f);
+	}
+
+	// Token: 0x060002F1 RID: 753 RVA: 0x00011B24 File Offset: 0x0000FD24
+	private void NewExpand(Nation revolt, Nation origin, City originCity, Nation limitToRightfulOwner)
+	{
+		List<City> list = new List<City>();
+		foreach (City city in origin.cities)
+		{
+			if (city != originCity)
+			{
+				list.Add(city);
+			}
+		}
+		Dictionary<LandTile, int> dictionary = this.CountDistancesWithinNation(origin, new List<City>
+		{
+			originCity
+		});
+		Dictionary<LandTile, int> dictionary2 = this.CountDistancesWithinNation(origin, list);
+		foreach (LandTile landTile in new List<LandTile>((limitToRightfulOwner != null) ? origin.occupiedTiles : origin.tiles))
+		{
+			int num;
+			int num2;
+			if (landTile.isOwnable && (limitToRightfulOwner == null || (landTile.rightfulOwner == limitToRightfulOwner && !landTile.isTheCapital())) && dictionary.TryGetValue(landTile, out num) && (dictionary2.TryGetValue(landTile, out num2) ? num2 : 2147483647) >= num)
+			{
+				landTile.RevoltOnTile(revolt);
+			}
+		}
+	}
+
+	// Token: 0x060002F2 RID: 754 RVA: 0x00011C40 File Offset: 0x0000FE40
+	private Dictionary<LandTile, int> CountDistancesWithinNation(Nation origin, List<City> seedCities)
+	{
+		Dictionary<LandTile, int> dictionary = new Dictionary<LandTile, int>();
+		Queue<LandTile> queue = new Queue<LandTile>();
+		using (List<City>.Enumerator enumerator = seedCities.GetEnumerator())
+		{
+			while (enumerator.MoveNext())
+			{
+				City city = enumerator.Current;
+				dictionary[city.tile] = 0;
+				queue.Enqueue(city.tile);
+			}
+			goto IL_C5;
+		}
+		IL_52:
+		LandTile landTile = queue.Dequeue();
+		int fromDistance = dictionary[landTile];
+		if (landTile.x > 0)
+		{
+			this.CalculateTileDistance(landTile.pleft, origin, fromDistance, dictionary, queue);
+		}
+		if (landTile.pright.x > 0)
+		{
+			this.CalculateTileDistance(landTile.pright, origin, fromDistance, dictionary, queue);
+		}
+		this.CalculateTileDistance(landTile.pup, origin, fromDistance, dictionary, queue);
+		this.CalculateTileDistance(landTile.pdown, origin, fromDistance, dictionary, queue);
+		IL_C5:
+		if (queue.Count <= 0)
+		{
+			return dictionary;
+		}
+		goto IL_52;
+	}
+
+	// Token: 0x060002F3 RID: 755 RVA: 0x00011D2C File Offset: 0x0000FF2C
+	private void CalculateTileDistance(LandTile tile, Nation origin, int fromDistance, Dictionary<LandTile, int> distance, Queue<LandTile> frontier)
+	{
+		if (tile.owner != origin)
+		{
+			return;
+		}
+		int num = fromDistance + MapUtils.GetTerrainWalkCost(tile.type);
+		int num2;
+		if (distance.TryGetValue(tile, out num2) && num >= num2)
+		{
+			return;
+		}
+		distance[tile] = num;
+		frontier.Enqueue(tile);
+	}
+
+	// Token: 0x060002F4 RID: 756 RVA: 0x00011D74 File Offset: 0x0000FF74
+	public bool SpawnCityWithinBorders(Nation nation, City city)
+	{
+		List<LandTile> list = (from tile in nation.tiles
+		where tile.isLand && tile.city == null && !tile.isTheCapital()
+		select tile).ToList<LandTile>();
+		global::Logger.Log(string.Format("{0} razed city and spawned a new one. {1} of {2} are usable.", nation.name, list.Count, nation.tiles.Count), global::Logger.Category.GameEvents);
+		if (list.Count < 1)
+		{
+			return false;
+		}
+		LandTile t = list[Random.Range(0, list.Count)];
+		if (!string.IsNullOrEmpty(city.name))
+		{
+			string text = LocalizationSystem.Localize("ac_new_city_prefix");
+			this.SpawnCityObject(t, (!city.name.StartsWith(text)) ? (text + " " + city.name) : city.name, 0, 0);
+		}
+		else
+		{
+			this.SpawnCityObject(t, MySingletonPersistent<RandomNamesV2>.Instance.GenerateAnyCityName(), 0, 0);
+		}
+		return true;
+	}
+
+	// Token: 0x060002F5 RID: 757 RVA: 0x00011E5E File Offset: 0x0001005E
+	public void SpawnNationObjects(Nation n)
+	{
+		Object.Instantiate<GameObject>(this.nationPrefab, this.nationLogicParent).GetComponent<NationLogic>().Initialize(n);
+		Object.Instantiate<GameObject>(this.namePrefab, this.nationNameCanvas).GetComponent<BigNationName>().Initialize(n);
+	}
+
+	// Token: 0x060002F6 RID: 758 RVA: 0x00011E98 File Offset: 0x00010098
+	internal void SpawnAllianceName(Alliance alliance)
+	{
+		Object.Instantiate<GameObject>(this.allianceNamePrefab, this.nationNameCanvas).GetComponent<BigAllianceName>().Initialize(alliance);
+	}
+
+	// Token: 0x060002F7 RID: 759 RVA: 0x00011EB8 File Offset: 0x000100B8
+	public void SpawnCityObject(LandTile t, string name, int rightfulOwnerId = 0, int revoltProgress = 0)
+	{
+		City city = new City(t, (rightfulOwnerId > 0) ? Events.allNations[rightfulOwnerId] : null, name, revoltProgress);
+		Object.Instantiate<GameObject>(this.cityPrefab, this.cityCanvas).GetComponent<CityLogic>().Initialize(city);
+	}
+
+	// Token: 0x060002F8 RID: 760 RVA: 0x00011EFD File Offset: 0x000100FD
+	internal void SpawnBattlePopup(LandTile landTile, Nation attacker, Nation owner)
+	{
+		Object.Instantiate<GameObject>(this.battlePrefab, this.cityCanvas).GetComponent<BattleLogic>().Initialize(landTile, attacker, owner);
+	}
+
+	// Token: 0x060002F9 RID: 761 RVA: 0x00011F1D File Offset: 0x0001011D
+	public void ManualAttack(Nation a, Nation b, bool toDeath)
+	{
+		if (b == null || b == a)
+		{
+			return;
+		}
+		this.TryWar(a, b, true, toDeath);
+	}
+
+	// Token: 0x060002FA RID: 762 RVA: 0x00011F34 File Offset: 0x00010134
+	public void ManualPeace(Nation a, Nation b)
+	{
+		if (b == null || b == a || !a.IsWarEnemyOf(b))
+		{
+			return;
+		}
+		bool flag = false;
+		for (int i = a.wars.Count - 1; i >= 0; i--)
+		{
+			War war = a.wars[i];
+			if ((war.attackersLeft.Contains(a.id) && war.defendersLeft.Contains(b.id)) || (war.defendersLeft.Contains(a.id) && war.attackersLeft.Contains(b.id)))
+			{
+				war.RemoveParticipant(a);
+				flag = true;
+			}
+		}
+		if (flag)
+		{
+			a.ClearTilesHeldAtWar();
+			a.ReturnToOldCapitalIfPossible();
+			PopupCommands.Instance.PeaceText(a, b);
+			PopupCommands.Instance.PeaceSprite(a);
+			PopupCommands.Instance.PeaceSprite(b);
+			if (Settings.diploView)
+			{
+				MySingleton<Map>.Instance.UpdateWholeMap();
+			}
+			MySingleton<NationDiplomacy>.Instance.CheckDiplomacyUpdate(a);
+		}
+	}
+
+	// Token: 0x060002FB RID: 763 RVA: 0x0001201C File Offset: 0x0001021C
+	public List<OccupationRow> GetWarOccupations(War war)
+	{
+		HashSet<Nation> warParticipants = this.GetWarParticipants(war);
+		Dictionary<ValueTuple<Nation, Nation>, OccupationRow> dictionary = new Dictionary<ValueTuple<Nation, Nation>, OccupationRow>();
+		foreach (Nation nation in warParticipants)
+		{
+			if (!nation.destroyed)
+			{
+				foreach (LandTile landTile in nation.occupiedTiles)
+				{
+					if (landTile.rightfulOwner != null && !landTile.isTheCapital())
+					{
+						this.AddToOccupationRow(dictionary, nation, landTile.rightfulOwner, landTile, false, warParticipants);
+					}
+				}
+			}
+		}
+		foreach (LandTile landTile2 in this.FindFrontEmptyTiles(warParticipants))
+		{
+			Nation emptyTileLastHolder = this.GetEmptyTileLastHolder(landTile2, warParticipants);
+			if (emptyTileLastHolder != null && emptyTileLastHolder != landTile2.rightfulOwner && landTile2.rightfulOwner != null)
+			{
+				this.AddToOccupationRow(dictionary, emptyTileLastHolder, landTile2.rightfulOwner, landTile2, true, warParticipants);
+			}
+		}
+		List<OccupationRow> list = new List<OccupationRow>();
+		foreach (int id in war.attackersLeft.Concat(war.defendersLeft))
+		{
+			Nation holder = Events.GetN(id);
+			list.AddRange(from row in dictionary.Values
+			where row.holder == holder
+			orderby row.tileCount descending
+			select row);
+		}
+		return list;
+	}
+
+	// Token: 0x060002FC RID: 764 RVA: 0x000121F8 File Offset: 0x000103F8
+	private void AddToOccupationRow(Dictionary<ValueTuple<Nation, Nation>, OccupationRow> rows, Nation holder, Nation rightful, LandTile tile, bool isEmpty, HashSet<Nation> participants)
+	{
+		OccupationRow occupationRow;
+		if (!rows.TryGetValue(new ValueTuple<Nation, Nation>(holder, rightful), out occupationRow))
+		{
+			bool flag = this.FindOccupationCity(holder, rightful) != null;
+			occupationRow = new OccupationRow
+			{
+				holder = holder,
+				rightful = rightful,
+				additional = !participants.Contains(rightful),
+				canPuppet = flag,
+				canReturn = (!rightful.destroyed || flag)
+			};
+			rows.Add(new ValueTuple<Nation, Nation>(holder, rightful), occupationRow);
+		}
+		occupationRow.tileCount++;
+		occupationRow.tiles.Add(tile);
+		if (tile.isLand)
+		{
+			occupationRow.landCount++;
+		}
+		if (isEmpty)
+		{
+			occupationRow.emptyCount++;
+		}
+	}
+
+	// Token: 0x060002FD RID: 765 RVA: 0x000122B4 File Offset: 0x000104B4
+	private City FindOccupationCity(Nation holder, Nation rightful)
+	{
+		return holder.cities.Find((City city) => city.rightfulOwner == rightful && city.tile.owner == holder && !city.tile.isTheCapital() && !city.isCore());
+	}
+
+	// Token: 0x060002FE RID: 766 RVA: 0x000122F1 File Offset: 0x000104F1
+	private HashSet<Nation> GetWarParticipants(War war)
+	{
+		return new HashSet<Nation>(war.attackersLeft.Concat(war.defendersLeft).Select(new Func<int, Nation>(Events.GetN)));
+	}
+
+	// Token: 0x060002FF RID: 767 RVA: 0x0001231C File Offset: 0x0001051C
+	public void ResolveWar(War war, List<OccupationDecision> decisions)
+	{
+		if (war == null || !Events.activeWars.Contains(war))
+		{
+			return;
+		}
+		HashSet<Nation> warParticipants = this.GetWarParticipants(war);
+		List<LandTile> frontEmptyTiles = this.FindFrontEmptyTiles(warParticipants);
+		List<LandTile> list = new List<LandTile>();
+		Dictionary<ValueTuple<Nation, Nation>, Nation> dictionary = new Dictionary<ValueTuple<Nation, Nation>, Nation>();
+		HashSet<Nation> hashSet = new HashSet<Nation>();
+		foreach (OccupationDecision occupationDecision in decisions)
+		{
+			Nation holder = occupationDecision.holder;
+			Nation rightful = occupationDecision.rightful;
+			if (holder != null && !holder.destroyed && rightful != null)
+			{
+				OccupationAction action = occupationDecision.action;
+				if (action != OccupationAction.Puppet)
+				{
+					if (action == OccupationAction.Return)
+					{
+						if (rightful.destroyed)
+						{
+							City city = this.FindOccupationCity(holder, rightful);
+							if (city != null)
+							{
+								Nation nation = this.CreateRevoltNation(city, false, false, rightful, true);
+								if (nation != null)
+								{
+									dictionary[new ValueTuple<Nation, Nation>(holder, rightful)] = nation;
+									hashSet.Add(nation);
+								}
+							}
+						}
+						else
+						{
+							foreach (LandTile landTile in holder.GetSpecificNationOccupiedTiles(rightful))
+							{
+								if (!landTile.isTheCapital())
+								{
+									landTile.SeizeTile(rightful);
+									list.Add(landTile);
+								}
+							}
+						}
+					}
+				}
+				else if (!hashSet.Contains(rightful))
+				{
+					City city2 = this.FindOccupationCity(holder, rightful);
+					if (city2 != null)
+					{
+						bool destroyed = rightful.destroyed;
+						Nation nation2 = this.CreateRevoltNation(city2, true, false, rightful, true);
+						if (nation2 != null)
+						{
+							dictionary[new ValueTuple<Nation, Nation>(holder, rightful)] = nation2;
+							if (destroyed)
+							{
+								hashSet.Add(nation2);
+							}
+						}
+					}
+				}
+			}
+		}
+		this.ResolveEmptyTiles(frontEmptyTiles, warParticipants, decisions, dictionary, list);
+		foreach (LandTile landTile2 in list)
+		{
+			landTile2.CheckIfUnsafe();
+		}
+		List<Nation> list2 = war.attackersLeft.Concat(war.defendersLeft).Select(new Func<int, Nation>(Events.GetN)).ToList<Nation>();
+		war.WarEnded();
+		if (war.attackersLeft.Count > 0 && war.defendersLeft.Count > 0)
+		{
+			PopupCommands.Instance.PeaceText(Events.allNations[war.attackers[0]], Events.allNations[war.defenders[0]]);
+		}
+		Events.activeWars.Remove(war);
+		MySingleton<GameSounds>.Instance.PlayPeaceSound();
+		foreach (Nation nation3 in list2)
+		{
+			PopupCommands.Instance.PeaceSprite(nation3);
+			nation3.ClearTilesHeldAtWar();
+			nation3.ReturnToOldCapitalIfPossible();
+			MySingleton<NationDiplomacy>.Instance.CheckDiplomacyUpdate(nation3);
+		}
+		if (Settings.diploView || MySingleton<Map>.Instance.isWarsView())
+		{
+			MySingleton<Map>.Instance.UpdateWholeMap();
+		}
+	}
+
+	// Token: 0x06000300 RID: 768 RVA: 0x00012674 File Offset: 0x00010874
+	private void ResolveEmptyTiles(List<LandTile> frontEmptyTiles, HashSet<Nation> participants, List<OccupationDecision> decisions, Dictionary<ValueTuple<Nation, Nation>, Nation> spawnedNations, List<LandTile> changedTiles)
+	{
+		Dictionary<ValueTuple<Nation, Nation>, OccupationAction> dictionary = new Dictionary<ValueTuple<Nation, Nation>, OccupationAction>();
+		foreach (OccupationDecision occupationDecision in decisions)
+		{
+			dictionary[new ValueTuple<Nation, Nation>(occupationDecision.holder, occupationDecision.rightful)] = occupationDecision.action;
+		}
+		foreach (LandTile landTile in frontEmptyTiles)
+		{
+			Nation nation;
+			if (landTile.owner == null && this.GetEmptyTileTarget(landTile, participants, dictionary, spawnedNations, out nation))
+			{
+				landTile.SeizeTile(nation);
+				changedTiles.Add(landTile);
+			}
+		}
+	}
+
+	// Token: 0x06000301 RID: 769 RVA: 0x00012740 File Offset: 0x00010940
+	private List<LandTile> FindFrontEmptyTiles(HashSet<Nation> participants)
+	{
+		HashSet<LandTile> hashSet = new HashSet<LandTile>();
+		for (int i = 0; i < Map.grid.width; i++)
+		{
+			for (int j = 0; j < Map.grid.height; j++)
+			{
+				LandTile value = Map.grid.GetValue(i, j, false);
+				if (value.owner == null && value.isOwnable)
+				{
+					Nation rightfulOwner = value.rightfulOwner;
+					if ((rightfulOwner != null && !rightfulOwner.destroyed && participants.Contains(rightfulOwner)) || this.GetEmptyTileLastHolder(value, participants) != null)
+					{
+						hashSet.Add(value);
+					}
+				}
+			}
+		}
+		List<LandTile> list = new List<LandTile>();
+		Queue<LandTile> queue = new Queue<LandTile>();
+		LandTile[] array = new LandTile[4];
+		foreach (LandTile landTile in hashSet)
+		{
+			int neighbours = this.GetNeighbours(landTile, array);
+			for (int k = 0; k < neighbours; k++)
+			{
+				if (array[k].owner != null && participants.Contains(array[k].owner))
+				{
+					queue.Enqueue(landTile);
+					break;
+				}
+			}
+		}
+		HashSet<LandTile> hashSet2 = new HashSet<LandTile>(queue);
+		while (queue.Count > 0)
+		{
+			LandTile landTile2 = queue.Dequeue();
+			list.Add(landTile2);
+			int neighbours2 = this.GetNeighbours(landTile2, array);
+			for (int l = 0; l < neighbours2; l++)
+			{
+				if (hashSet.Contains(array[l]) && hashSet2.Add(array[l]))
+				{
+					queue.Enqueue(array[l]);
+				}
+			}
+		}
+		return list;
+	}
+
+	// Token: 0x06000302 RID: 770 RVA: 0x000128D8 File Offset: 0x00010AD8
+	private int GetNeighbours(LandTile tile, LandTile[] buffer)
+	{
+		int result = 0;
+		buffer[result++] = tile.pup;
+		buffer[result++] = tile.pdown;
+		if (AISettings.LoopingMap || tile.x > 0)
+		{
+			buffer[result++] = tile.pleft;
+		}
+		if (AISettings.LoopingMap || tile.pright.x > 0)
+		{
+			buffer[result++] = tile.pright;
+		}
+		return result;
+	}
+
+	// Token: 0x06000303 RID: 771 RVA: 0x00012944 File Offset: 0x00010B44
+	private Nation GetEmptyTileLastHolder(LandTile tile, HashSet<Nation> participants)
+	{
+		Nation lastOwner = tile.LastOwner;
+		if (lastOwner == null || lastOwner.destroyed || !participants.Contains(lastOwner))
+		{
+			return null;
+		}
+		return lastOwner;
+	}
+
+	// Token: 0x06000304 RID: 772 RVA: 0x00012970 File Offset: 0x00010B70
+	private bool GetEmptyTileTarget(LandTile tile, HashSet<Nation> participants, Dictionary<ValueTuple<Nation, Nation>, OccupationAction> actions, Dictionary<ValueTuple<Nation, Nation>, Nation> spawnedNations, out Nation target)
+	{
+		target = null;
+		Nation rightfulOwner = tile.rightfulOwner;
+		Nation emptyTileLastHolder = this.GetEmptyTileLastHolder(tile, participants);
+		bool flag = rightfulOwner != null && !rightfulOwner.destroyed;
+		if (emptyTileLastHolder == null || emptyTileLastHolder == rightfulOwner)
+		{
+			target = (flag ? rightfulOwner : null);
+			return target != null;
+		}
+		OccupationAction occupationAction;
+		actions.TryGetValue(new ValueTuple<Nation, Nation>(emptyTileLastHolder, rightfulOwner), out occupationAction);
+		if (occupationAction != OccupationAction.Puppet)
+		{
+			if (occupationAction == OccupationAction.Return)
+			{
+				target = (flag ? rightfulOwner : emptyTileLastHolder);
+			}
+			else
+			{
+				target = emptyTileLastHolder;
+			}
+		}
+		else
+		{
+			Nation nation;
+			target = (spawnedNations.TryGetValue(new ValueTuple<Nation, Nation>(emptyTileLastHolder, rightfulOwner), out nation) ? nation : emptyTileLastHolder);
+		}
+		return true;
+	}
+
+	// Token: 0x06000305 RID: 773 RVA: 0x00012A00 File Offset: 0x00010C00
+	public void EndWars()
+	{
+		if (Events.activeWars.Count == 0)
+		{
+			return;
+		}
+		bool flag = false;
+		bool flag2 = false;
+		HashSet<int> hashSet = null;
+		for (int i = Events.activeWars.Count - 1; i >= 0; i--)
+		{
+			War war = Events.activeWars[i];
+			if (this.inGameTime - war.startTime > war.targetLength || war.attackersLeft.Count < 1 || war.defendersLeft.Count < 1 || (this.BothAreBroke(war) && this.inGameTime - war.startTime > 3f))
+			{
+				flag = true;
+				if (hashSet == null)
+				{
+					hashSet = new HashSet<int>();
+				}
+				hashSet.UnionWith(war.attackersLeft);
+				hashSet.UnionWith(war.defendersLeft);
+				flag2 = this.CheckPuppetActions(war);
+				war.WarEnded();
+				if (war.attackersLeft.Count > 0 && war.defendersLeft.Count > 0)
+				{
+					PopupCommands.Instance.PeaceText(Events.allNations[war.attackers[0]], Events.allNations[war.defenders[0]]);
+				}
+				if (MySingleton<Map>.Instance.isWarsView() || (Settings.diploView && Session.Instance.selectedNation != null && (war.attackersLeft.Contains(Session.Instance.selectedNation.id) || war.defendersLeft.Contains(Session.Instance.selectedNation.id))))
+				{
+					MySingleton<Map>.Instance.UpdateWholeMap();
+				}
+				Events.activeWars.RemoveAt(i);
+			}
+		}
+		if (flag)
+		{
+			if (!flag2)
+			{
+				MySingleton<GameSounds>.Instance.PlayPeaceSound();
+			}
+			foreach (int index in hashSet)
+			{
+				Nation nation = Events.allNations[index];
+				PopupCommands.Instance.PeaceSprite(nation);
+				nation.ClearTilesHeldAtWar();
+				nation.ReturnToOldCapitalIfPossible();
+				this.TryRevolt(nation, false, 1);
+				MySingleton<NationDiplomacy>.Instance.CheckDiplomacyUpdate(nation);
+			}
+		}
+	}
+
+	// Token: 0x06000306 RID: 774 RVA: 0x00012C2C File Offset: 0x00010E2C
+	private bool CheckPuppetActions(War war)
+	{
+		if (war.attackersLeft.Count > 0 && war.defendersLeft.Count > 0 && war.attackers[0] == war.attackersLeft[0] && war.defenders[0] == war.defendersLeft[0])
+		{
+			Nation n = Events.GetN(war.attackersLeft[0]);
+			Nation n2 = Events.GetN(war.defendersLeft[0]);
+			if (n.liegeId == n2.id && n.area >= war.aInitArea)
+			{
+				n.liegeId = 0;
+				n2.puppetIds.Remove(n.id);
+				MySingleton<Map>.Instance.UpdateNationTilesOnMap(n);
+				PopupCommands.Instance.ReleasePuppetText(n2, n);
+			}
+			else
+			{
+				if (MySingletonPersistent<WorldAISettings>.Instance.aiSettings.createPuppets && !n2.IsPuppet() && n2.area < war.dIntiArea && (float)n.area > (float)n2.area * 3.5f)
+				{
+					return this.TryEstablishingPuppet(n, n2, Random.Range(30, 60), Random.Range(15, 40));
+				}
+				if (MySingletonPersistent<WorldAISettings>.Instance.aiSettings.createPuppets && !n.IsPuppet() && n.area < war.aInitArea && (float)n2.area > (float)n.area * 3.5f)
+				{
+					return this.TryEstablishingPuppet(n2, n, Random.Range(30, 60), Random.Range(15, 40));
+				}
+				if (n2.area < war.dIntiArea && n.area > war.aInitArea && Random.Range(0, 2) == 0)
+				{
+					MySingleton<BonusManager>.Instance.AddTemporaryBonus<Temporary_WarReparationsWinner>(n, new object[]
+					{
+						n2
+					});
+					MySingleton<BonusManager>.Instance.AddTemporaryBonus<Temporary_WarReparationsLoser>(n2, Array.Empty<object>());
+				}
+				else if (n.area < war.aInitArea && n2.area > war.dIntiArea && Random.Range(0, 2) == 0)
+				{
+					MySingleton<BonusManager>.Instance.AddTemporaryBonus<Temporary_WarReparationsWinner>(n2, new object[]
+					{
+						n
+					});
+					MySingleton<BonusManager>.Instance.AddTemporaryBonus<Temporary_WarReparationsLoser>(n, Array.Empty<object>());
+				}
+			}
+			if (n.liegeId == n2.id)
+			{
+				n.Loyalty = 40;
+			}
+		}
+		return false;
+	}
+
+	// Token: 0x06000307 RID: 775 RVA: 0x00012E68 File Offset: 0x00011068
+	private bool BothAreBroke(War war)
+	{
+		float num = 0f;
+		for (int i = 0; i < war.attackersLeft.Count; i++)
+		{
+			num += (float)Events.allNations[war.attackersLeft[i]].StoredBns;
+		}
+		float num2 = 0f;
+		for (int j = 0; j < war.defendersLeft.Count; j++)
+		{
+			num2 += (float)Events.allNations[war.defendersLeft[j]].StoredBns;
+		}
+		return num < 20f && num2 < 20f;
+	}
+
+	// Token: 0x06000308 RID: 776 RVA: 0x00012F00 File Offset: 0x00011100
+	public void TryWar(Nation attacker, Nation target, bool manualAttack = false, bool toDeath = false)
+	{
+		attacker.truces.RemoveAll((Truce truce) => truce.endDate < this.inGameTime);
+		if (target == null)
+		{
+			return;
+		}
+		if (attacker.liegeId != target.id && (!attacker.neighbours.Contains(target) || !target.neighbours.Contains(attacker)))
+		{
+			return;
+		}
+		if (attacker.IsAlliedTo(target))
+		{
+			if (attacker.alliance.ids[0] != attacker.id)
+			{
+				attacker.stress++;
+			}
+			if (attacker.alliance.ids[0] != target.id)
+			{
+				target.stress++;
+			}
+			Alliance alliance = attacker.alliance;
+			MonoBehaviour.print(string.Concat(new string[]
+			{
+				attacker.name,
+				" tried to attack ally ",
+				target.name,
+				", stress ",
+				attacker.stress.ToString()
+			}));
+			if (MySingletonPersistent<WorldAISettings>.Instance.aiSettings.leaveAlliances && attacker.CanCreateCivilWar())
+			{
+				PopupCommands.Instance.UnionSplit(attacker, attacker.alliance, alliance);
+				return;
+			}
+			if (MySingletonPersistent<WorldAISettings>.Instance.aiSettings.leaveAlliances && attacker.stress >= 7)
+			{
+				PopupCommands.Instance.AllyLeaveText(attacker);
+				attacker.alliance.RemoveFromAlliance(attacker);
+			}
+			return;
+		}
+		else
+		{
+			if (!manualAttack && attacker.IsPuppet() && attacker.liegeId == target.id && attacker.Loyalty > 10)
+			{
+				return;
+			}
+			if (target.IsPuppet() && attacker.id == target.liegeId)
+			{
+				return;
+			}
+			if (attacker.IsPuppet() && attacker.liegeId == target.liegeId)
+			{
+				return;
+			}
+			if (target.IsPuppet() && attacker.alliance != null && attacker.alliance.ids.Contains(target.liegeId))
+			{
+				return;
+			}
+			if (attacker.IsPuppet() && target.id != attacker.liegeId && target.alliance != null && target.alliance.ids.Contains(attacker.liegeId))
+			{
+				return;
+			}
+			if (attacker.IsPuppet() && target.IsPuppet() && Events.allNations[attacker.liegeId].alliance != null && Events.allNations[attacker.liegeId].alliance.ids.Contains(target.liegeId))
+			{
+				return;
+			}
+			if (!manualAttack && !MySingletonPersistent<WorldAISettings>.Instance.aiSettings.startWars)
+			{
+				return;
+			}
+			if (attacker.IsWarEnemyOf(target))
+			{
+				return;
+			}
+			Truce truce2;
+			if (!manualAttack && attacker.HasTruceWith(target, out truce2))
+			{
+				return;
+			}
+			MySingleton<GameSounds>.Instance.PlayWarSound();
+			PopupCommands.Instance.WarSprite(attacker, target);
+			War war = new War();
+			war.attackers = new List<int>();
+			war.defenders = new List<int>();
+			if (attacker.alliance != null)
+			{
+				using (List<int>.Enumerator enumerator = attacker.alliance.ids.GetEnumerator())
+				{
+					while (enumerator.MoveNext())
+					{
+						int num = enumerator.Current;
+						if (Events.allNations[num].neighbours.Contains(target))
+						{
+							war.attackers.Add(num);
+						}
+					}
+					goto IL_31C;
+				}
+			}
+			war.attackers.Add(attacker.id);
+			IL_31C:
+			if (attacker.IsPuppet() && Events.allNations[attacker.liegeId].neighbours.Contains(target))
+			{
+				war.attackers.Add(attacker.liegeId);
+			}
+			foreach (int num2 in attacker.puppetIds)
+			{
+				if (num2 != attacker.id && !attacker.IsWarEnemyOf(Events.allNations[num2]) && Events.allNations[num2].neighbours.Contains(target))
+				{
+					war.attackers.Add(num2);
+				}
+			}
+			if (target.alliance != null)
+			{
+				using (List<int>.Enumerator enumerator = target.alliance.ids.GetEnumerator())
+				{
+					while (enumerator.MoveNext())
+					{
+						int num3 = enumerator.Current;
+						if (Events.allNations[num3].neighbours.Contains(attacker))
+						{
+							war.defenders.Add(num3);
+						}
+					}
+					goto IL_43C;
+				}
+			}
+			war.defenders.Add(target.id);
+			IL_43C:
+			if (target.IsPuppet())
+			{
+				target.Autonomy -= 5;
+				if (target.GetLiege().neighbours.Contains(attacker))
+				{
+					war.defenders.Add(target.liegeId);
+				}
+			}
+			foreach (int num4 in target.puppetIds)
+			{
+				if (Events.allNations[num4].neighbours.Contains(attacker))
+				{
+					war.defenders.Add(num4);
+				}
+			}
+			war.attackersLeft = new List<int>(war.attackers);
+			war.defendersLeft = new List<int>(war.defenders);
+			war.aInitArea = attacker.area;
+			war.dIntiArea = target.area;
+			war.targetLength = (toDeath ? 10000f : Mathf.Pow(Random.Range(2f, 8f), 2f));
+			war.startTime = this.inGameTime;
+			bool flag = MySingleton<Map>.Instance.isWarsView() || (Settings.diploView && Session.Instance.selectedNation != null && (war.attackers.Contains(Session.Instance.selectedNation.id) || war.defenders.Contains(Session.Instance.selectedNation.id)));
+			foreach (int id in war.attackers)
+			{
+				Nation n = Events.GetN(id);
+				n.wars.Add(war);
+				n.totalWars++;
+				if (MySingletonPersistent<WorldAISettings>.Instance.aiSettings.revolts)
+				{
+					foreach (City city in n.cities)
+					{
+						if (city.isCity())
+						{
+							city.RevoltProgress += (float)Random.Range(15, 22);
+						}
+					}
+				}
+				MySingleton<NationDiplomacy>.Instance.CheckDiplomacyUpdate(n);
+				if (flag)
+				{
+					MySingleton<Map>.Instance.UpdateNationTilesOnMap(n);
+				}
+				else
+				{
+					n.UpdateListererTilesOnMap();
+				}
+			}
+			foreach (int id2 in war.defenders)
+			{
+				Nation n2 = Events.GetN(id2);
+				n2.wars.Add(war);
+				n2.totalWars++;
+				if (MySingletonPersistent<WorldAISettings>.Instance.aiSettings.revolts)
+				{
+					foreach (City city2 in n2.cities)
+					{
+						if (city2.isCity())
+						{
+							city2.RevoltProgress += (float)Random.Range(3, 7);
+						}
+					}
+				}
+				MySingleton<NationDiplomacy>.Instance.CheckDiplomacyUpdate(n2);
+				if (flag)
+				{
+					MySingleton<Map>.Instance.UpdateNationTilesOnMap(n2);
+				}
+				else
+				{
+					n2.UpdateListererTilesOnMap();
+				}
+			}
+			Events.activeWars.Add(war);
+			MySingleton<WarPopupContainer>.Instance.SpawnWar(war);
+			if (attacker.liegeId == target.id)
+			{
+				PopupCommands.Instance.PuppetWarText(attacker, target);
+				return;
+			}
+			PopupCommands.Instance.WarText(attacker, target);
+			return;
+		}
+	}
+
+	// Token: 0x06000309 RID: 777 RVA: 0x00013708 File Offset: 0x00011908
+	public Nation GetWarTarget(Nation source)
+	{
+		Nation rebel = null;
+		source.neighbours.RemoveAll(delegate(Nation n)
+		{
+			if (n.destroyed)
+			{
+				return true;
+			}
+			if (n.originId == source.id)
+			{
+				rebel = n;
+			}
+			return false;
+		});
+		if (source.neighbours.Count < 1)
+		{
+			return null;
+		}
+		Nation nation = (rebel != null) ? rebel : ((source.IsPuppet() && source.Loyalty <= 10 && source.neighbours.Contains(source.GetLiege())) ? source.GetLiege() : source.neighbours[Random.Range(0, source.neighbours.Count)]);
+		nation.neighbours.RemoveAll((Nation n) => n.destroyed);
+		if (nation.neighbours.Contains(source))
+		{
+			return nation;
+		}
+		return null;
+	}
+
+	// Token: 0x0600030A RID: 778 RVA: 0x0001381C File Offset: 0x00011A1C
+	public void MakeMoves()
+	{
+		if (MySingletonPersistent<WorldAISettings>.Instance.aiSettings.majorBattles)
+		{
+			foreach (War war in Events.activeWars)
+			{
+				war.UpdateLoop();
+			}
+		}
+		this.startWarTimer -= Time.deltaTime;
+		if (this.startWarTimer < 0f)
+		{
+			if (Events.activeNations.Count < 25)
+			{
+				this.startWarTimer = Random.Range(0.5f, 4.5f);
+			}
+			else if (Events.activeNations.Count < 50)
+			{
+				this.startWarTimer = Random.Range(0.1f, 3.5f);
+			}
+			else if (Events.activeNations.Count < 75)
+			{
+				this.startWarTimer = Random.Range(0.1f, 2.75f);
+			}
+			else
+			{
+				this.startWarTimer = Random.Range(0.1f, 2f);
+			}
+			MySingleton<EventGiver>.Instance.EventUpdateLoop();
+			foreach (Nation nation in Events.activeNations)
+			{
+				nation.neighbours.Clear();
+			}
+			if (this.achievementData.ironMan && !this.smallToBigAchGotten && this.achievementData.starters >= 50 && this.achievementData.smallIds.Count > 0)
+			{
+				int num = Events.activeNations.Max((Nation n) => n.area);
+				foreach (int id in this.achievementData.smallIds)
+				{
+					if (!Events.GetN(id).destroyed && Events.GetN(id).area == num)
+					{
+						SteamStatsManager instance = MySingletonPersistent<SteamStatsManager>.Instance;
+						if (instance != null)
+						{
+							instance.UnlockAchievement(SteamStatsManager.achievementNames.SmallestToBiggest, true, false);
+						}
+						this.smallToBigAchGotten = true;
+					}
+				}
+			}
+			return;
+		}
+	}
+
+	// Token: 0x04000270 RID: 624
+	[Title("Spawnable Prefabs", 20, 10f, true, 2f, TextAnchor.MiddleLeft, StringInputMode.Constant)]
+	[SerializeField]
+	private GameObject nationPrefab;
+
+	// Token: 0x04000271 RID: 625
+	[SerializeField]
+	private GameObject namePrefab;
+
+	// Token: 0x04000272 RID: 626
+	[SerializeField]
+	private GameObject allianceNamePrefab;
+
+	// Token: 0x04000273 RID: 627
+	[SerializeField]
+	private GameObject cityPrefab;
+
+	// Token: 0x04000274 RID: 628
+	[SerializeField]
+	private GameObject nuke;
+
+	// Token: 0x04000275 RID: 629
+	[SerializeField]
+	private GameObject battlePrefab;
+
+	// Token: 0x04000276 RID: 630
+	[Title("Parents for Spawnables", 20, 10f, true, 2f, TextAnchor.MiddleLeft, StringInputMode.Constant)]
+	[SerializeField]
+	private Transform cityCanvas;
+
+	// Token: 0x04000277 RID: 631
+	[SerializeField]
+	private Transform nationNameCanvas;
+
+	// Token: 0x04000278 RID: 632
+	[SerializeField]
+	private Transform nationLogicParent;
+
+	// Token: 0x04000279 RID: 633
+	[Title("Simulation Time", 20, 10f, true, 2f, TextAnchor.MiddleLeft, StringInputMode.Constant)]
+	[ReadOnly]
+	public float inGameTime;
+
+	// Token: 0x0400027A RID: 634
+	[ReadOnly]
+	public int startYear = 1;
+
+	// Token: 0x0400027B RID: 635
+	[ReadOnly]
+	public int startMonth;
+
+	// Token: 0x0400027C RID: 636
+	[ReadOnly]
+	public float monthScaleStartTime = 6f;
+
+	// Token: 0x0400027D RID: 637
+	[Space]
+	public AchievementData achievementData;
+
+	// Token: 0x0400027E RID: 638
+	private bool smallToBigAchGotten;
+
+	// Token: 0x0400027F RID: 639
+	public static List<Nation> allNations;
+
+	// Token: 0x04000280 RID: 640
+	public static List<Nation> activeNations;
+
+	// Token: 0x04000281 RID: 641
+	public static List<War> activeWars;
+
+	// Token: 0x04000282 RID: 642
+	public static List<Alliance> alliances;
+
+	// Token: 0x04000283 RID: 643
+	public static List<City> allCities;
+
+	// Token: 0x04000284 RID: 644
+	private float startWarTimer = 5f;
+}
